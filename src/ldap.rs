@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use ldap3::{LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
+use ldap3::{LdapConnAsync, LdapConnSettings, LdapError, Scope, SearchEntry};
 use serde_json::{Map, Value};
 
 /// RFC 4515 LDAP-escape the string leaves of the tool arguments, so CEL
@@ -58,21 +58,15 @@ pub async fn run_search(
     let settings = LdapConnSettings::new().set_conn_timeout(timeout);
     let (conn, mut ldap) = LdapConnAsync::with_settings(settings, url)
         .await
-        .map_err(|e| {
-            mcpg_plugin_protocol::redact::redact_in_text(&format!("LDAP connect failed: {e}"))
-        })?;
+        .map_err(|e| format!("LDAP connect failed: {}", cause(&e)))?;
     ldap3::drive!(conn);
 
     ldap.with_timeout(timeout);
     ldap.simple_bind(bind_dn, bind_password)
         .await
-        .map_err(|e| {
-            mcpg_plugin_protocol::redact::redact_in_text(&format!("LDAP bind failed: {e}"))
-        })?
+        .map_err(|e| format!("LDAP bind failed: {}", cause(&e)))?
         .success()
-        .map_err(|e| {
-            mcpg_plugin_protocol::redact::redact_in_text(&format!("LDAP bind rejected: {e}"))
-        })?;
+        .map_err(|e| format!("LDAP bind rejected: {}", cause(&e)))?;
 
     let attrs: Vec<&str> = if attributes.is_empty() {
         vec!["*"]
@@ -96,10 +90,54 @@ pub async fn run_search(
     Ok(SearchOutcome { entries })
 }
 
+/// The kind of a connect or bind error. The text of the directory's answer
+/// is left out: a directory can quote the bind name or the address in it.
+fn cause(error: &LdapError) -> String {
+    match error {
+        LdapError::LdapResult { result } => format!("the directory answered result {}", result.rc),
+        LdapError::Io { source } => {
+            // A certificate that is not accepted arrives here, and only its
+            // text says why.
+            tracing::warn!(target: "mcpg::ldap", error = %source, "the connection to the directory failed");
+            format!("I/O error: {}", source.kind())
+        }
+        LdapError::Timeout { .. } => "timed out".to_owned(),
+        LdapError::OpSend { .. } | LdapError::ResultRecv { .. } => {
+            "channel closed: the directory ended the connection".to_owned()
+        }
+        LdapError::UrlParsing { .. } => "the url is not valid".to_owned(),
+        LdapError::UnknownScheme(_) => "the url scheme is not an LDAP one".to_owned(),
+        _ => "error in the LDAP client".to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_cause_has_the_result_code_and_not_the_text_of_the_directory() {
+        let refused = LdapError::LdapResult {
+            result: ldap3::LdapResult {
+                rc: 49,
+                matched: "cn=in-the-text".to_owned(),
+                text: "in-the-text".to_owned(),
+                refs: vec!["ldap://in-the-text".to_owned()],
+                ctrls: vec![],
+            },
+        };
+        assert_eq!(cause(&refused), "the directory answered result 49");
+        assert_eq!(
+            cause(&LdapError::UnknownScheme("in-the-text".to_owned())),
+            "the url scheme is not an LDAP one"
+        );
+        let source = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "in-the-text");
+        assert_eq!(
+            cause(&LdapError::Io { source }),
+            "I/O error: connection refused"
+        );
+    }
 
     #[test]
     fn escapes_filter_metachars_only_on_strings() {

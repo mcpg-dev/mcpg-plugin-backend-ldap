@@ -31,7 +31,7 @@ mod envelope;
 mod ldap;
 mod types;
 
-use envelope::{build_result_envelope, classify_error};
+use envelope::{build_result_envelope, classify_error, shown_address};
 pub use types::{LdapBackendSpec, LdapScope};
 
 /// Embedded plugin descriptor.
@@ -369,7 +369,7 @@ impl BackendPlugin for LdapBackendPlugin {
 
         debug!(
             backend = %backend_name,
-            url = %parsed.url,
+            url = %shown_address(&parsed.url),
             base_dn = %parsed.base_dn,
             scope = parsed.scope.as_str(),
             "registered LDAP binding profile"
@@ -472,6 +472,7 @@ impl BackendPlugin for LdapBackendPlugin {
         {
             Ok(s) => s,
             Err(e) => {
+                tracing::warn!(tool = %tool_name, profile = backend_name, field = "filter", error = %e, "an expression of the configuration failed");
                 return self
                     .finish_error(
                         &profile,

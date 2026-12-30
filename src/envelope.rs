@@ -3,7 +3,24 @@
 //! the gateway's `is_error` signal (same contract as the http/soap
 //! backends).
 
+use mcpg_plugin_protocol::redact::REDACTED;
 use serde_json::{Value, json};
+
+/// The scheme, host and port of `url`. With an `@` behind the host, a
+/// password that is not encoded ended the authority, and the host is a part
+/// of the sign-in: nothing is shown.
+#[must_use]
+pub fn shown_address(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return REDACTED.to_owned();
+    };
+    let (authority, behind) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    if behind.contains('@') {
+        return REDACTED.to_owned();
+    }
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    format!("{scheme}://{host}")
+}
 
 /// Build a downstream-error object for the envelope's `downstreamError`
 /// slot. `retryable` connectivity/timeout failures get backoff guidance;
@@ -62,7 +79,7 @@ pub fn build_result_envelope(
         "toolName": tool_name,
         "profile": profile_name,
         "request": {
-            "url": url,
+            "url": shown_address(url),
             "baseDn": base_dn,
             "scope": scope,
             "filter": resolved_filter,
@@ -84,6 +101,22 @@ pub fn build_result_envelope(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_has_no_sign_in_and_no_path() {
+        for (url, shown) in [
+            ("ldap://dir.test:389", "ldap://dir.test:389"),
+            ("ldaps://cn=a:pw@dir.test/dc=b?cn", "ldaps://dir.test"),
+            ("ldap://cn=a:p@w@dir.test:389", "ldap://dir.test:389"),
+            ("ldap://cn=a:p/w@dir.test:389", REDACTED),
+            ("ldap://cn=a:p?w@dir.test:389", REDACTED),
+            ("ldap://cn=a:p#w@dir.test:389", REDACTED),
+            ("ldap://cn=a:47/w@dir.test:389", REDACTED),
+            ("cn=a:pw@dir.test", REDACTED),
+        ] {
+            assert_eq!(shown_address(url), shown, "{url}");
+        }
+    }
 
     #[test]
     fn connect_failure_is_retryable_transport_error() {
